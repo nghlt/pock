@@ -140,6 +140,40 @@ pock setup --uninstall  # Cleanly remove indicator configuration
 
 ---
 
+## 🌐 SSH Auto-Menu on Login
+
+You can automatically bring up the interactive session menu whenever you connect to your server over SSH:
+
+### Bash / Zsh
+Add this snippet to the bottom of your `~/.bashrc` or `~/.zshrc`:
+
+```bash
+# Auto-launch pock interactive session menu on SSH login
+if ([ -n "$SSH_CONNECTION" ] || [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ]) && [ -z "$POCK_SESSION" ] && [ -t 0 ]; then
+    pock ls
+fi
+```
+
+### Fish
+Add this snippet to your `~/.config/fish/config.fish`:
+
+```fish
+# Auto-launch pock interactive session menu on SSH login
+if test -n "$SSH_CONNECTION" -o -n "$SSH_CLIENT" -o -n "$SSH_TTY"
+    and test -z "$POCK_SESSION"
+    and isatty stdin
+    pock ls
+end
+```
+
+### 💡 Why this snippet is safe:
+- **SSH-Only**: Only runs during remote SSH logins (`$SSH_CONNECTION`, `$SSH_CLIENT`, or `$SSH_TTY`).
+- **No Infinite Nesting**: Checks `[ -z "$POCK_SESSION" ]` so it never runs again recursively inside an active pock session.
+- **Safe for Non-Interactive Tools**: The `[ -t 0 ]` (`isatty stdin`) check ensures non-interactive commands (`ssh host "cmd"`, `scp`, `rsync`, `sftp`) run seamlessly without hanging.
+- **Zero Friction**: Pressing <kbd>Enter</kbd> or typing `0` instantly exits the menu and drops you into your normal shell prompt.
+
+---
+
 ## 🔧 Environment Variables
 
 | Variable | Description |
