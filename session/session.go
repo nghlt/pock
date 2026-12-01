@@ -70,7 +70,28 @@ func ErrorPath(name string) (string, error) {
 	return filepath.Join(dir, name+".err"), nil
 }
 
-// Save saves session info to disk
+// withDataDirLock acquires an exclusive advisory lock on DataDir for short metadata operations.
+func withDataDirLock(fn func() error) error {
+	dir, err := EnsureDataDir()
+	if err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dir, ".pock.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fn()
+	}
+	defer f.Close()
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fn()
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+
+	return fn()
+}
+
+// Save saves session info to disk atomically via a temporary file and rename.
 func (s *Session) Save() error {
 	path, err := InfoPath(s.Name)
 	if err != nil {
@@ -80,9 +101,33 @@ func (s *Session) Save() error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal session info: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, s.Name+".json.tmp.*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp session info: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("failed to write session info: %w", err)
 	}
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to chmod session info: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close session info: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("failed to rename session info: %w", err)
+	}
+	cleanupTmp = false
 	return nil
 }
 
@@ -167,7 +212,19 @@ func CleanupStale() error {
 	if err != nil {
 		return err
 	}
+	if _, err := os.Stat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat data directory: %w", err)
+	}
 
+	return withDataDirLock(func() error {
+		return cleanupStaleLocked(dir)
+	})
+}
+
+func cleanupStaleLocked(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -215,6 +272,28 @@ func CleanupStale() error {
 	return nil
 }
 
+// isSessionFileAlive checks whether a session is alive without holding or acquiring locks.
+func isSessionFileAlive(name string) bool {
+	sockPath, err := SocketPath(name)
+	if err != nil {
+		return false
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		return false
+	}
+	sess, err := Load(name)
+	if err != nil {
+		return false
+	}
+	return IsSessionAlive(sess)
+}
+
+// IsReady checks non-destructively whether a session exists and is alive.
+// Unlike Exists, it never removes files if metadata or socket are still being initialized.
+func IsReady(name string) bool {
+	return isSessionFileAlive(name)
+}
+
 // Exists checks if a session exists and is alive.
 // If the session is stale (from previous boot or dead process) or an orphaned socket exists,
 // it automatically cleans up the stale files and returns false.
@@ -227,53 +306,74 @@ func Exists(name string) bool {
 		return false
 	}
 
-	// Socket file exists, check if session is actually alive
-	sess, err := Load(name)
-	if err != nil {
-		// Socket exists but no valid json metadata -> stale/orphaned
-		_ = Remove(name)
-		return false
-	}
+	exists := false
+	_ = withDataDirLock(func() error {
+		if _, err := os.Stat(sockPath); err != nil {
+			return nil
+		}
 
-	if !IsSessionAlive(sess) {
-		// Stale session (dead process or previous boot)
-		_ = Remove(name)
-		return false
-	}
+		// Socket file exists, check if session is actually alive
+		sess, err := Load(name)
+		if err != nil {
+			// Socket exists but no valid json metadata -> stale/orphaned
+			_ = Remove(name)
+			return nil
+		}
 
-	return true
+		if !IsSessionAlive(sess) {
+			// Stale session (dead process or previous boot)
+			_ = Remove(name)
+			return nil
+		}
+
+		exists = true
+		return nil
+	})
+	return exists
 }
 
 // List returns all active sessions, cleaning up any stale ones
 func List() ([]*Session, error) {
-	if err := CleanupStale(); err != nil {
-		return nil, err
-	}
-
 	dir, err := DataDir()
 	if err != nil {
 		return nil, err
 	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	if _, err := os.Stat(dir); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to read data directory: %w", err)
+		return nil, fmt.Errorf("failed to stat data directory: %w", err)
 	}
 
 	var sessions []*Session
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
+	err = withDataDirLock(func() error {
+		if err := cleanupStaleLocked(dir); err != nil {
+			return err
 		}
-		name := entry.Name()[:len(entry.Name())-5] // remove .json
-		s, err := Load(name)
+
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("failed to read data directory: %w", err)
 		}
-		sessions = append(sessions, s)
+
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+				continue
+			}
+			name := entry.Name()[:len(entry.Name())-5] // remove .json
+			s, err := Load(name)
+			if err != nil {
+				continue
+			}
+			sessions = append(sessions, s)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return sessions, nil
 }

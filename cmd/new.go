@@ -119,6 +119,11 @@ func createAndAttachSession(name string, command []string, attachIfExists bool) 
 		os.Exit(1)
 	}
 
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- serverCmd.Wait()
+	}()
+
 	// Wait for server to start with fast adaptive backoff
 	delays := []time.Duration{
 		1 * time.Millisecond,
@@ -130,8 +135,9 @@ func createAndAttachSession(name string, command []string, attachIfExists bool) 
 	startTime := time.Now()
 	timeout := 5 * time.Second
 
+waitLoop:
 	for time.Since(startTime) < timeout {
-		if session.Exists(name) {
+		if session.IsReady(name) {
 			break
 		}
 		// Check if server wrote an error
@@ -142,6 +148,27 @@ func createAndAttachSession(name string, command []string, attachIfExists bool) 
 				os.Exit(1)
 			}
 		}
+		// Fail fast if server exited before becoming ready
+		select {
+		case waitErr := <-serverDone:
+			if session.IsReady(name) {
+				break waitLoop
+			}
+			if errPath != "" {
+				if errData, err := os.ReadFile(errPath); err == nil && len(errData) > 0 {
+					_ = os.Remove(errPath)
+					fmt.Fprintf(os.Stderr, "Error: %s\n", string(errData))
+					os.Exit(1)
+				}
+			}
+			if waitErr != nil {
+				fmt.Fprintf(os.Stderr, "Error: failed to create session (server exited: %v)\n", waitErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: failed to create session (server exited prematurely)\n")
+			}
+			os.Exit(1)
+		default:
+		}
 		delay := 50 * time.Millisecond
 		if len(delays) > 0 {
 			delay = delays[0]
@@ -150,7 +177,7 @@ func createAndAttachSession(name string, command []string, attachIfExists bool) 
 		time.Sleep(delay)
 	}
 
-	if !session.Exists(name) {
+	if !session.IsReady(name) {
 		// Check for error file one more time
 		if errPath != "" {
 			if errData, err := os.ReadFile(errPath); err == nil && len(errData) > 0 {

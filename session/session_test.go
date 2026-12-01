@@ -3,6 +3,7 @@ package session
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -314,5 +315,47 @@ func TestListCleansStale(t *testing.T) {
 	// Verify dead session was cleaned up
 	if _, err := os.Stat(deadSock); err == nil {
 		t.Errorf("expected dead-session socket to be removed")
+	}
+}
+
+func TestIsReadyNonDestructive(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("POCK_DATA_DIR", tempDir)
+
+	sockPath, _ := SocketPath("starting")
+	if err := os.WriteFile(sockPath, []byte(""), 0600); err != nil {
+		t.Fatalf("failed to create socket: %v", err)
+	}
+
+	// IsReady must return false when json is not written yet, WITHOUT removing the socket
+	if IsReady("starting") {
+		t.Fatalf("expected IsReady to return false before metadata is saved")
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		t.Fatalf("expected IsReady not to remove socket during startup, got: %v", err)
+	}
+
+	// Save metadata atomically; IsReady should now return true
+	sess := &Session{
+		Name:   "starting",
+		PID:    os.Getpid(),
+		BootID: CurrentBootID(),
+	}
+	if err := sess.Save(); err != nil {
+		t.Fatalf("failed to save session: %v", err)
+	}
+	if !IsReady("starting") {
+		t.Fatalf("expected IsReady to return true once metadata and socket exist")
+	}
+
+	// Ensure no leftover temp files remain from atomic Save
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".json.tmp.") {
+			t.Errorf("unexpected temp file left behind: %s", e.Name())
+		}
 	}
 }

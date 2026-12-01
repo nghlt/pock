@@ -126,27 +126,42 @@ func NewServer(name string, command []string) (*Server, error) {
 		return nil, err
 	}
 
-	// Remove any leftover socket file before listening
-	_ = os.Remove(sockPath)
+	var listener net.Listener
+	var sess *Session
+	err = withDataDirLock(func() error {
+		if isSessionFileAlive(name) {
+			return os.ErrExist
+		}
 
-	listener, err := net.Listen("unix", sockPath)
+		// Remove any stale session files before listening
+		_ = Remove(name)
+
+		l, err := net.Listen("unix", sockPath)
+		if err != nil {
+			return err
+		}
+
+		// Save session info while holding lock so CleanupStale/Exists cannot
+		// observe a newly-created socket before metadata is written.
+		s := &Session{
+			Name:       name,
+			PID:        os.Getpid(),
+			Command:    command,
+			LastActive: time.Now(),
+			BootID:     CurrentBootID(),
+		}
+		if err := s.Save(); err != nil {
+			_ = l.Close()
+			_ = os.Remove(sockPath)
+			return err
+		}
+
+		listener = l
+		sess = s
+		return nil
+	})
 	if err != nil {
 		_ = p.Close()
-		return nil, err
-	}
-
-	// Save session info
-	sess := &Session{
-		Name:       name,
-		PID:        os.Getpid(),
-		Command:    command,
-		LastActive: time.Now(),
-		BootID:     CurrentBootID(),
-	}
-	if err := sess.Save(); err != nil {
-		_ = listener.Close()
-		_ = p.Close()
-		_ = os.Remove(sockPath)
 		return nil, err
 	}
 
@@ -240,8 +255,13 @@ func (s *Server) Shutdown() {
 	}
 	s.mu.Unlock()
 
-	// Clean up session files
-	_ = Remove(s.session.Name)
+	// Clean up session files only if they still belong to this server process
+	_ = withDataDirLock(func() error {
+		if cur, err := Load(s.session.Name); err == nil && cur.PID != os.Getpid() {
+			return nil
+		}
+		return Remove(s.session.Name)
+	})
 }
 
 // handlePTYOutput reads from PTY and broadcasts to all clients
